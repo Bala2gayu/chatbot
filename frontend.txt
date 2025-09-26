@@ -1,0 +1,228 @@
+from flask import Flask, request, jsonify, session, g, send_from_directory
+from flask_cors import CORS
+import sqlite3
+import os
+import threading
+import logging
+import datetime
+import io
+import csv
+import numpy as np
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+# -------------------------------
+# Configuration
+# -------------------------------
+DB_PATH = 'chatbot_full.db'
+ANALYTICS_CSV = 'analytics.csv'
+LOGFILE = 'chatbot_logs.log'
+CONFIDENCE_THRESHOLD = 0.38  # TF-IDF cosine similarity threshold
+SECRET_KEY = 'change_this_to_a_secure_random_value'
+STATIC_FOLDER = 'frontend'  # Folder where index.html is stored
+
+# -------------------------------
+# App setup
+# -------------------------------
+app = Flask(__name__, static_folder=STATIC_FOLDER)
+app.secret_key = SECRET_KEY
+CORS(app)
+LOCK = threading.Lock()
+
+logging.basicConfig(filename=LOGFILE, level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+# -------------------------------
+# Database helpers (KB + history)
+# -------------------------------
+def get_db():
+    db = getattr(g, '_database', None)
+    if db is None:
+        db = g._database = sqlite3.connect(DB_PATH)
+        db.row_factory = sqlite3.Row
+    return db
+
+@app.teardown_appcontext
+def close_connection(exception):
+    db = getattr(g, '_database', None)
+    if db is not None:
+        db.close()
+
+def init_db():
+    first = not os.path.exists(DB_PATH)
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS kb (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            question TEXT NOT NULL,
+            answer TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    ''')
+
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            user_message TEXT NOT NULL,
+            bot_reply TEXT NOT NULL,
+            status TEXT NOT NULL,
+            timestamp TEXT NOT NULL
+        )
+    ''')
+
+    conn.commit()
+
+    if first:
+        now = datetime.datetime.utcnow().isoformat()
+        samples = [
+            ("What is entrepreneurship?", "Entrepreneurship is the process of starting and managing a business venture to make a profit while taking on financial risk."),
+            ("How do I find startup funding?", "You can explore options like bootstrapping, angel investors, venture capital, bank loans, crowdfunding, and government schemes for entrepreneurs.")
+            # Add other KB entries as needed
+        ]
+        c.executemany('INSERT INTO kb (question, answer, created_at) VALUES (?, ?, ?)', [(q, a, now) for q, a in samples])
+        conn.commit()
+    conn.close()
+
+init_db()
+
+# -------------------------------
+# Knowledge Base Class
+# -------------------------------
+class KnowledgeBase:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.questions = []
+        self.answers = []
+        self.ids = []
+        self.vectorizer = None
+        self.vectors = None
+        self._load_from_db()
+
+    def _load_from_db(self):
+        with self.lock:
+            conn = sqlite3.connect(DB_PATH)
+            conn.row_factory = sqlite3.Row
+            c = conn.cursor()
+            c.execute('SELECT id, question, answer FROM kb ORDER BY id')
+            rows = c.fetchall()
+            self.ids = [r['id'] for r in rows]
+            self.questions = [r['question'] for r in rows]
+            self.answers = [r['answer'] for r in rows]
+            conn.close()
+            self._rebuild_vectors()
+
+    def _rebuild_vectors(self):
+        if not self.questions:
+            self.vectorizer = None
+            self.vectors = None
+            return
+        self.vectorizer = TfidfVectorizer(ngram_range=(1,2), stop_words='english')
+        self.vectors = self.vectorizer.fit_transform(self.questions)
+
+    def add_entry(self, question, answer):
+        now = datetime.datetime.utcnow().isoformat()
+        with LOCK:
+            conn = sqlite3.connect(DB_PATH)
+            c = conn.cursor()
+            c.execute('INSERT INTO kb (question, answer, created_at) VALUES (?, ?, ?)', (question, answer, now))
+            conn.commit()
+            conn.close()
+            self._load_from_db()
+
+    def delete_entry(self, entry_id):
+        with LOCK:
+            conn = sqlite3.connect(DB_PATH)
+            c = conn.cursor()
+            c.execute('DELETE FROM kb WHERE id = ?', (entry_id,))
+            conn.commit()
+            conn.close()
+            self._load_from_db()
+
+    def list_entries(self):
+        return [{'id': _id, 'question': q, 'answer': a} for _id, q, a in zip(self.ids, self.questions, self.answers)]
+
+    def query(self, text, top_k=1):
+        if not self.questions or self.vectorizer is None or self.vectors is None:
+            return None, 0.0
+        q_vec = self.vectorizer.transform([text])
+        sims = cosine_similarity(q_vec, self.vectors)[0]
+        idxs = np.argsort(-sims)[:top_k]
+        top_idx = idxs[0]
+        score = float(sims[top_idx])
+        return {'id': int(self.ids[top_idx]), 'question': self.questions[top_idx], 'answer': self.answers[top_idx]}, score
+
+KB = KnowledgeBase()
+
+# -------------------------------
+# Helper functions
+# -------------------------------
+def log_interaction(user_query, bot_reply, status):
+    logging.info(f"{status} | User: {user_query} | Bot: {bot_reply}")
+    header_needed = not os.path.exists(ANALYTICS_CSV)
+    with open(ANALYTICS_CSV, 'a', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        if header_needed:
+            writer.writerow(['timestamp', 'status', 'user_query', 'bot_reply'])
+        writer.writerow([datetime.datetime.utcnow().isoformat(), status, user_query, bot_reply])
+
+def save_history(session_id, user_message, bot_reply, status):
+    conn = get_db()
+    c = conn.cursor()
+    ts = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    c.execute('INSERT INTO history (session_id, user_message, bot_reply, status, timestamp) VALUES (?, ?, ?, ?, ?)',
+              (session_id, user_message, bot_reply, status, ts))
+    conn.commit()
+
+# -------------------------------
+# Routes
+# -------------------------------
+@app.route('/')
+def serve_frontend():
+    return send_from_directory(app.static_folder, 'index.html')
+
+@app.route('/chat', methods=['POST'])
+def chat():
+    data = request.get_json(force=True)
+    message = data.get('message', '').strip()
+    if not message:
+        return jsonify({'error': 'message is required'}), 400
+
+    session_id = session.get('sid')
+    if not session_id:
+        session_id = str(datetime.datetime.utcnow().timestamp())
+        session['sid'] = session_id
+
+    # KB retrieval
+    best, score = KB.query(message)
+    if best and score >= 0.38:
+        reply = best['answer']
+        log_interaction(message, reply, 'KB_ANSWER')
+        save_history(session_id, message, reply, 'KB_ANSWER')
+        return jsonify({'reply': reply}), 200
+
+    fallback = "I don't have a confident answer. Please rephrase or ask about entrepreneurship/funding."
+    log_interaction(message, fallback, 'FALLBACK')
+    save_history(session_id, message, fallback, 'FALLBACK')
+    return jsonify({'reply': fallback}), 200
+
+@app.route('/history', methods=['GET'])
+def get_history():
+    session_id = session.get('sid')
+    if not session_id:
+        return jsonify({'history': []}), 200
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('SELECT user_message, bot_reply FROM history WHERE session_id = ? ORDER BY id', (session_id,))
+    rows = c.fetchall()
+    history = [{'user': r['user_message'], 'bot': r['bot_reply']} for r in rows]
+    return jsonify({'history': history}), 200
+
+# -------------------------------
+# Run
+# -------------------------------
+if __name__ == '__main__':
+    import os
+    port = int(os.environ.get('PORT', 5000))
+    app.run(host='0.0.0.0', port=port)
